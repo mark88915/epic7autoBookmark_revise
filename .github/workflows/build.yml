@@ -6,15 +6,30 @@ on:
       target_os:
         description: "Select the target OS for packaging"
         required: true
-        default: "windows"
+        default: "both"
         type: choice
         options:
+          - both
           - windows
           - macos
+      release_tag:
+        description: "Release 版本號（例如 v2026.12.12）；留空 = 只產出 artifact，不發 Release"
+        required: false
+        default: ""
+        type: string
+      release_notes:
+        description: "Release 說明（選填；留空則自動產生）"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   build:
-    runs-on: ${{ inputs.target_os == 'windows' && 'windows-latest' || 'macos-latest' }}
+    strategy:
+      matrix:
+        # both = 兩個平台都打包；否則只打包選擇的平台
+        target: ${{ fromJSON(inputs.target_os == 'both' && '["windows","macos"]' || format('["{0}"]', inputs.target_os)) }}
+    runs-on: ${{ matrix.target == 'windows' && 'windows-latest' || 'macos-latest' }}
     steps:
       # 1. 檢出代碼
       - name: Checkout repository
@@ -35,32 +50,57 @@ jobs:
 
       # 4. 使用 PyInstaller 打包 (Windows)
       - name: Build with PyInstaller (Windows)
-        if: inputs.target_os == 'windows'
+        if: matrix.target == 'windows'
         run: pyinstaller -F -w -i main.ico --add-data "img;img" --hidden-import PyQt6 --name Epic7AutoBookmark main.py
 
       # 4. 使用 PyInstaller 打包 (macOS)
       - name: Build with PyInstaller (macOS)
-        if: inputs.target_os == 'macos'
+        if: matrix.target == 'macos'
         # macOS 不用 -F（單檔模式會在 Dock 出現兩個 icon，PyInstaller 也不建議 .app 用單檔模式）
         run: pyinstaller -w -i main.icns --add-data "img:img" --hidden-import PyQt6 --name Epic7AutoBookmark main.py
 
       # 5. 為 macOS 簽署 .app
       - name: Sign macOS app
-        if: inputs.target_os == 'macos'
+        if: matrix.target == 'macos'
         run: |
           codesign -f -s - dist/Epic7AutoBookmark.app
 
       # 6. 為 macOS 壓縮 .app（因為 .app 是資料夾）
       - name: Zip macOS app
-        if: inputs.target_os == 'macos'
+        if: matrix.target == 'macos'
         run: |
           cd dist
           zip -r Epic7AutoBookmark.app.zip Epic7AutoBookmark.app
 
-      # 7. 上傳構建成品
+      # 7. 上傳構建成品（artifact 預設保存 90 天）
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Epic7AutoBookmark-${{ inputs.target_os }}
+          name: Epic7AutoBookmark-${{ matrix.target }}
           path: |
-            ${{ inputs.target_os == 'windows' && 'dist/Epic7AutoBookmark.exe' || 'dist/Epic7AutoBookmark.app.zip' }}
+            ${{ matrix.target == 'windows' && 'dist/Epic7AutoBookmark.exe' || 'dist/Epic7AutoBookmark.app.zip' }}
+
+  # 有填版本號才發 Release：等所有平台打包完，一次建立 Release 並掛上檔案（Release 不會過期）
+  release:
+    if: inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: ${{ inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          body: ${{ inputs.release_notes }}
+          generate_release_notes: ${{ inputs.release_notes == '' }}
+          files: dist/*
+          fail_on_unmatched_files: true
