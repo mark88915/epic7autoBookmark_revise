@@ -8,16 +8,95 @@
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from adbutils import adb, AdbDevice
-from numpy import asarray
+from numpy import asarray, fromfile, uint8
 import aircv
+import cv2
 import json
+import os
+import math
 import random
+import sys
+import threading
+import time
 
-# 讀設定檔並轉成json格式，然後從中取值並賦值
-file = open("config.json", "r", encoding="utf-8")
-config = json.load(file)
+
+# 程式所在目錄：打包後是執行檔旁邊（macOS .app 則是 .app 所在的資料夾），開發模式是 main.py 所在資料夾
+def app_dir():
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(sys.executable)
+        marker = ".app" + os.sep + "Contents" + os.sep + "MacOS"
+        if marker in exe_dir:
+            return os.path.dirname(exe_dir[: exe_dir.index(marker) + 4])
+        return exe_dir
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+# 打包進執行檔的資源（img）：PyInstaller -F 會解壓到 sys._MEIPASS
+def resource_path(relative_path):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, relative_path)
+
+
+# 讀設定檔：依序找 程式所在目錄、執行檔所在目錄、目前工作目錄；都找不到就用預設值
+DEFAULT_CONFIG = {
+    "adb_addr": "127.0.0.1:5555",
+    "e7_language": "zh-TW",
+    # 以下為卡住保護的門檻，可自行調整
+    "network_wait_seconds": 60,  # 網路 loading 最多等幾秒
+    "popup_wait_seconds": 15,  # 點書籤 / 刷新後，視窗最多等幾秒出現
+    "max_click_times": 10,  # 購買 / 確認按鈕最多點幾次
+    "max_popup_retry": 3,  # 點書籤後購買視窗連續幾次沒出現就停止
+}
+
+
+def load_config():
+    candidates = [
+        os.path.join(app_dir(), "config.json"),
+        os.path.join(os.path.dirname(sys.executable), "config.json"),
+        os.path.join(os.getcwd(), "config.json"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return {**DEFAULT_CONFIG, **json.load(f)}, path
+    return dict(DEFAULT_CONFIG), None
+
+
+config, config_path = load_config()
 adb_addr = config["adb_addr"]
 e7_language = config["e7_language"]
+
+# 每種書籤的價格
+COVENANT_COST = 184000
+MYSTIC_COST = 280000
+
+# 書籤的相似度門檻預設值：神秘實測常落在 0.88~0.89，所以預設比聖約低
+DEFAULT_COVENANT_THRESHOLD = 0.9
+DEFAULT_MYSTIC_THRESHOLD = 0.85
+# 按鈕類（購買、刷新、確認）的相似度門檻
+BUTTON_THRESHOLD = 0.9
+
+# 告警模式：商店共 6 格，一輪最多各出現 1 個聖約 / 神秘，所以每次刷新的機率 = 6 × 單格機率
+SHOP_SLOTS = 6
+COVENANT_RATE = 0.006602509  # 單格出現聖約的機率
+MYSTIC_RATE = 0.001700646  # 單格出現神秘的機率
+
+
+# 平均刷幾次會出現 1 個（無條件進位）：聖約 26 次、神秘 99 次
+def expected_interval(rate: float) -> int:
+    return math.ceil(1 / (SHOP_SLOTS * rate))
+
+
+# 讀圖片：cv2.imread 在 Windows 路徑有中文時會讀不到，改用 numpy 讀檔再解碼
+def imread(relative_path):
+    path = resource_path(relative_path)
+    if not os.path.isfile(path):
+        raise RuntimeError(f"找不到圖片: {relative_path}")
+    image = cv2.imdecode(fromfile(path, dtype=uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError(f"圖片讀取失敗: {relative_path}")
+    return image
+
 
 # 確認坐標軸位置 (好像未使用，先假定為開發階段的工具函數)
 def pointOffset(point):
@@ -29,6 +108,22 @@ def pointOffset(point):
 def doubleClick(device: AdbDevice, x: int, y: int):
     device.click(x, y)
     device.click(x, y)
+
+
+# 使用者按下停止
+class StopRequested(Exception):
+    pass
+
+
+# 卡住超過門檻，需要停止（訊息會顯示在 log）
+class StuckError(Exception):
+    pass
+
+
+# 告警彈窗中使用者選擇「否」，終止這輪
+class AlertStop(Exception):
+    pass
+
 
 # QtCore.QThread類
 class worker(QtCore.QThread):
@@ -46,86 +141,175 @@ class worker(QtCore.QThread):
     emitLog = QtCore.pyqtSignal(str)
     emitMoney = QtCore.pyqtSignal(str)
     emitStone = QtCore.pyqtSignal(str)
+    emitAlert = QtCore.pyqtSignal(str)  # 觸發告警，請 UI 跳彈窗詢問是否繼續
 
     def __init__(self):
         super().__init__()
+        self.alertEnabled = False
+        self.alertTolerance = 2
+        self.alertAnswered = threading.Event()
+        self.alertContinue = False
+        self.covenantThreshold = DEFAULT_COVENANT_THRESHOLD
+        self.mysticThreshold = DEFAULT_MYSTIC_THRESHOLD
+
+    # 書籤相似度門檻（開始前設定）
+    def setThresholds(self, covenantThreshold: float, mysticThreshold: float):
+        self.covenantThreshold = covenantThreshold
+        self.mysticThreshold = mysticThreshold
 
     # 開始執行前塞值，類似建構子
-    def setVariable(self, startMode: int, expectNum: int, moneyNum: int, stoneNum: int):
+    def setVariable(self, startMode: int, expectNum: int, moneyNum: int, stoneNum: int, alertEnabled: bool = False, alertTolerance: int = 2):
         self.startMode = startMode
         self.expectNum = expectNum
         self.moneyNum = moneyNum
         self.stoneNum = stoneNum
-    
-    # 共用函數：單純判斷模板是否存在
-    def find_template(self, screenshot, template):
-        location = aircv.find_template(screenshot, template, 0.9)
-        if location:
-            return True
-        return False
+        self.alertEnabled = alertEnabled
+        self.alertTolerance = alertTolerance
 
-    # 共用函數：尋找模板並進行雙擊操作
-    def find_and_double_click(self, device, screenshot, template, offset_x, offset_y):
-        location = aircv.find_template(screenshot, template, 0.9)
+
+    # UI 回覆告警彈窗（在 UI 執行緒呼叫）
+    def answerAlert(self, isContinue: bool):
+        self.alertContinue = isContinue
+        self.alertAnswered.set()
+
+    # 觸發告警：暫停並等使用者在彈窗選擇；選「是」之後這輪不再告警，選「否」就終止並結算
+    def raise_alert(self, message: str):
+        self.emitLog.emit(f"===== 告警：{message}，暫停刷新 =====")
+        self.alertAnswered.clear()
+        self.emitAlert.emit(message)
+        while not self.alertAnswered.wait(0.2):
+            self.check_stop()
+        if not self.alertContinue:
+            raise AlertStop()
+        self.alertEnabled = False
+        self.emitLog.emit("繼續刷新，這輪不再告警")
+
+    # 共用函數：按下停止就中斷
+    def check_stop(self):
+        if self.isInterruptionRequested():
+            raise StopRequested()
+
+    # 共用函數：等待 seconds 秒（期間仍會檢查是否按下停止）
+    def wait(self, seconds: int):
+        for _ in range(seconds):
+            self.check_stop()
+            QtCore.QThread.sleep(1)
+
+    # 共用函數：截圖
+    def screenshot(self, device):
+        self.check_stop()
+        return asarray(device.screenshot())
+
+    # 共用函數：單純判斷模板是否存在（按鈕類用 BUTTON_THRESHOLD）
+    def find_template(self, screenshot, template, rgb=False, threshold=BUTTON_THRESHOLD):
+        return aircv.find_template(screenshot, template, threshold, rgb)
+
+    # 共用函數：尋找模板並進行雙擊操作；找到回傳位置資訊（含相似度），沒找到回傳 None
+    def find_and_double_click(self, device, screenshot, template, offset_x, offset_y, threshold=BUTTON_THRESHOLD):
+        location = self.find_template(screenshot, template, threshold=threshold)
         if location:
             result = location["result"]
             doubleClick(device, result[0] + offset_x, result[1] + offset_y)
-            return True
+        return location
+
+    # 共用函數：每秒截圖一次，直到 template 出現（回傳位置）或超過 timeout 秒（回傳 None）
+    def wait_until_appear(self, device, template, timeout: int):
+        deadline = time.monotonic() + timeout
+        while True:
+            location = self.find_template(self.screenshot(device), template)
+            if location:
+                return location
+            if time.monotonic() >= deadline:
+                return None
+            self.wait(1)
+
+    # 共用函數：一直點 location，直到 template 消失；點了 max_click_times 次還在就回傳 False
+    def click_until_gone(self, device, template, location, rgb=False):
+        x, y = location["result"]
+        for _ in range(config["max_click_times"]):
+            doubleClick(device, x, y)
+            self.wait(1)
+            if not self.find_template(self.screenshot(device), template, rgb):
+                return True
+            self.wait(1)
         return False
 
-    # 共用函數：處理購買按鈕的點擊和確認邏輯
-    def handle_buy_button(self, device, buy_screenshot, buyButton, startMode, expectNum, moneyNum, money_cost, emitLog, emitMoney):
-        buyButtonLocation = aircv.find_template(buy_screenshot, buyButton, 0.9)
-        if buyButtonLocation:
-            buyButtonFoundResult = buyButtonLocation["result"]
-            while True:
-                doubleClick(device, buyButtonFoundResult[0], buyButtonFoundResult[1])
-                QtCore.QThread.sleep(1)
-                after_buy_screenshot = asarray(device.screenshot())
-                buyButtonLocationAfter = aircv.find_template(after_buy_screenshot, buyButton, 0.9, True)
-                if not buyButtonLocationAfter:
-                    break
-                QtCore.QThread.sleep(1)
+    # 共用函數：網路 loading 時等待刷新按鈕重新出現，3~5 秒的波動照常繼續；超過門檻才停止
+    def wait_network(self, device, refreshButton):
+        timeout = config["network_wait_seconds"]
+        deadline = time.monotonic() + timeout
+        while not self.find_template(self.screenshot(device), refreshButton):
+            if time.monotonic() >= deadline:
+                raise StuckError(f"網路超過 {timeout} 秒沒有恢復")
+            self.emitLog.emit("===== 網路波動中，延時1秒 =====")
+            self.wait(1)
 
-            if startMode == 1 or startMode == 2:
-                expectNum -= 1
-                emitLog.emit(f"剩餘次數: {expectNum}次")
+    # 共用函數：書籤已點開後的購買流程
+    # 回傳 True = 買到；False = 購買視窗沒出現（呼叫端下一輪重新點書籤）
+    def buy_bookmark(self, device, buyButton, refreshButton, kind: int, cost: int, name: str):
+        buyButtonLocation = self.wait_until_appear(device, buyButton, config["popup_wait_seconds"])
+        if not buyButtonLocation:
+            return False
 
-            moneyNum -= money_cost
-            emitMoney.emit(str(moneyNum))
-            return True, expectNum, moneyNum
-        return False, expectNum, moneyNum
+        # 購買按鈕點到消失為止；一直消失不了通常是金幣不足或被其他視窗擋住
+        if not self.click_until_gone(device, buyButton, buyButtonLocation, True):
+            raise StuckError(f"購買按鈕點了 {config['max_click_times']} 次仍在，可能金幣不足或被視窗擋住")
 
-    # 共用函數：處理刷新按鈕的點擊和確認邏輯
-    def handle_refresh_button(self, device, screenshot, refreshButton, refreshYesButton, stoneNum, startMode, expectNum, emitStone, emitLog):
-        refreshButtonLocation = aircv.find_template(screenshot, refreshButton, 0.9)
-        if refreshButtonLocation:
-            refreshButtonFoundResult = refreshButtonLocation["result"]
-            doubleClick(device, refreshButtonFoundResult[0], refreshButtonFoundResult[1])
-            QtCore.QThread.sleep(1)
+        self.moneyNum -= cost
+        self.emitMoney.emit(str(self.moneyNum))
 
-            while True:
-                confirm_screenshot = asarray(device.screenshot())
-                refreshYesButtonLocation = aircv.find_template(confirm_screenshot, refreshYesButton, 0.9)
-                if refreshYesButtonLocation:
-                    refreshYesButtonFoundResult = refreshYesButtonLocation["result"]
-                    while True:
-                        doubleClick(device, refreshYesButtonFoundResult[0], refreshYesButtonFoundResult[1])
-                        QtCore.QThread.sleep(1)
-                        after_click_yes_screenshot = asarray(device.screenshot())
-                        refreshYesButtonLocation = aircv.find_template(after_click_yes_screenshot, refreshYesButton, 0.9)
-                        if not refreshYesButtonLocation:
-                            break
-                        QtCore.QThread.sleep(1)
+        # 兩種書籤都會買，但只有買到「目標那一種」才扣剩餘次數
+        if self.startMode == kind:
+            self.expectNum -= 1
+            self.emitLog.emit(f"買到{name}，目標剩 {self.expectNum} 次")
+        elif self.startMode == 3:
+            self.emitLog.emit(f"買到{name}")
+        else:
+            self.emitLog.emit(f"買到{name}（非目標，不扣次數）")
 
-                    stoneNum -= 3
-                    emitStone.emit(str(stoneNum))
-                    if startMode == 3:
-                        expectNum -= 3
-                        emitLog.emit(f"剩餘次數: {int(expectNum/3)}次")
-                    return True, stoneNum, expectNum
-                QtCore.QThread.sleep(1)
-        return False, stoneNum, expectNum
+        # 購買完成後確認刷新按鈕出現，若因為網路波動導致loading就繼續等，避免在loading中還在跑後續動作導致可能有書籤漏買
+        self.wait_network(device, refreshButton)
+        return True
+
+    # 共用函數：處理刷新按鈕的點擊和確認邏輯；回傳 False = 畫面上找不到刷新按鈕（下一輪再試）
+    def refresh_shop(self, device, refreshButton, refreshYesButton):
+        refreshButtonLocation = self.find_template(self.screenshot(device), refreshButton)
+        if not refreshButtonLocation:
+            return False
+        x, y = refreshButtonLocation["result"]
+
+        # 點刷新後等確認視窗；沒出現就再點一次刷新，還是沒出現才停止
+        refreshYesButtonLocation = None
+        for _ in range(2):
+            doubleClick(device, x, y)
+            self.wait(1)
+            refreshYesButtonLocation = self.wait_until_appear(device, refreshYesButton, config["popup_wait_seconds"])
+            if refreshYesButtonLocation:
+                break
+        if not refreshYesButtonLocation:
+            raise StuckError("點了刷新但確認視窗一直沒出現")
+
+        if not self.click_until_gone(device, refreshYesButton, refreshYesButtonLocation):
+            raise StuckError(f"刷新確認按鈕點了 {config['max_click_times']} 次仍在，可能天空石不足或被視窗擋住")
+
+        self.stoneNum -= 3
+        self.emitStone.emit(str(self.stoneNum))
+        if self.startMode == 3:
+            self.expectNum -= 3
+            self.emitLog.emit(f"刷新完成，天空石額度剩 {self.expectNum // 3} 次")
+
+        # 刷新完成後確認刷新按鈕出現，若因為網路波動導致loading就繼續等
+        self.wait_network(device, refreshButton)
+        return True
+
+    # 是否還要繼續刷
+    def should_continue(self):
+        if self.moneyNum < MYSTIC_COST or self.stoneNum < 3:
+            return False
+        # 天空石模式：剩下的額度還夠刷一次才刷，避免多花
+        if self.startMode == 3:
+            return self.expectNum >= 3
+        return self.expectNum > 0
 
     # QtCore.QThread程式進入點
     def run(self):
@@ -134,27 +318,38 @@ class worker(QtCore.QThread):
         print("startMode: ", self.startMode)
         print("expectedNum: ", self.expectNum)
 
+        refreshTime = 0
+        covenantFoundTime = 0
+        mysticFoundTime = 0
+        started = False
+
         try:
             self.emitLog.emit("===== 初始化 =====")
 
-            QtCore.QThread.sleep(1)
+            if config_path is None:
+                self.emitLog.emit("找不到 config.json，使用預設設定")
+
+            self.wait(1)
 
             # check input
-            if self.moneyNum < 280000:
-                self.emitLog.emit("錯誤: 金幣不足28萬")
-                raise ValueError("out of money")
+            if self.moneyNum < MYSTIC_COST:
+                raise StuckError("金幣不足28萬")
 
             if self.stoneNum < 3:
-                self.emitLog.emit("錯誤: 天空石不足以刷新商店")
-                raise ValueError("out of stone")
+                raise StuckError("天空石不足以刷新商店")
 
             if self.startMode == 3 and self.expectNum > self.stoneNum:
-                self.emitLog.emit("錯誤: 天空石使用數量大於持有數量")
-                raise ValueError("stone input error")
+                raise StuckError("天空石使用數量大於持有數量")
+
+            if self.startMode == 3 and self.expectNum < 3:
+                raise StuckError("天空石使用數量至少要3個")
+
+            if self.startMode == 3 and self.expectNum % 3 != 0:
+                self.emitLog.emit(f"天空石以3個為單位，實際會使用 {self.expectNum // 3 * 3} 個")
 
             self.emitLog.emit("正在嘗試連接模擬器......")
 
-            QtCore.QThread.sleep(1)
+            self.wait(1)
 
             adb.connect(adb_addr, timeout=10)
 
@@ -162,136 +357,205 @@ class worker(QtCore.QThread):
 
             self.emitLog.emit("adb連接成功")
 
-            QtCore.QThread.sleep(1)
+            # 點擊、滑動的座標都是以 1920x1080 為準
+            width, height = device.window_size()
+            if sorted((width, height)) != [1080, 1920]:
+                self.emitLog.emit(f"注意: 模擬器解析度是 {width}x{height}，建議 1920x1080")
+
+            covenant = imread("img/covenantLocation.png")
+            mystic = imread("img/mysticLocation.png")
+            buyButton = imread(f"img/buyButton-{e7_language}.png")
+            refreshButton = imread(f"img/refreshButton-{e7_language}.png")
+            refreshYesButton = imread(f"img/refreshYesButton-{e7_language}.png")
+
+            self.wait(1)
 
             self.emitLog.emit("初始化完成")
 
-            QtCore.QThread.sleep(1)
+            self.wait(1)
 
+            self.emitLog.emit(f"相似度門檻: 聖約 {self.covenantThreshold:.2f}、神秘 {self.mysticThreshold:.2f}")
             self.emitLog.emit("===== 刷商店 =====")
+            if self.startMode == 1:
+                self.emitLog.emit(f"模式: 聖約 {self.expectNum} 次")
+            elif self.startMode == 2:
+                self.emitLog.emit(f"模式: 神秘 {self.expectNum} 次")
+            else:
+                self.emitLog.emit(f"模式: 天空石 {self.expectNum // 3 * 3} 個（刷新 {self.expectNum // 3} 次）")
+            started = True
 
-            QtCore.QThread.sleep(1)
+            self.wait(1)
 
-            refreshTime = 0
-            covenantFoundTime = 0
-            mysticFoundTime = 0
+            # 告警模式設定：不分模式，聖約、神秘各自計算，任一種連續太久沒出現就告警
+            alertTargets = {
+                1: {"name": "聖約", "interval": expected_interval(COVENANT_RATE)},
+                2: {"name": "神秘", "interval": expected_interval(MYSTIC_RATE)},
+            }
+            refreshesWithout = {1: 0, 2: 0}  # 距離上次刷到該書籤，已經刷新幾次
+            if self.alertEnabled:
+                rules = "、".join(
+                    f"{t['name']}連續 {t['interval'] * self.alertTolerance} 次沒出現" for t in alertTargets.values()
+                )
+                self.emitLog.emit(f"告警模式: {rules}，就暫停詢問")
 
-            covenant = aircv.imread("./img/covenantLocation.png")
-            mystic = aircv.imread("./img/mysticLocation.png")
-            buyButton = aircv.imread(f"./img/buyButton-{e7_language}.png")
-            refreshButton = aircv.imread(f"./img/refreshButton-{e7_language}.png")
-            refreshYesButton = aircv.imread(f"./img/refreshYesButton-{e7_language}.png")
-            
             # MAIN Logic
             needRefresh = False
             covenantFound = False
             mysticFound = False
+            popupFailTime = 0  # 點書籤後購買視窗連續沒出現的次數
 
-            while self.expectNum > 0 and self.moneyNum > 280000 and self.stoneNum >= 3:
-                screenshot = asarray(device.screenshot())
+            while self.should_continue():
+                screenshot = self.screenshot(device)
+                retryPending = False  # 這一輪有書籤的購買視窗沒出現，下一輪要重試
 
-                # 處理聖約書籤
-                found = self.find_and_double_click(device, screenshot, covenant, 800, 40)
-                if found and (not covenantFound):
-                    covenantFound = True
-                    print("find covenant!")
-                    self.emitLog.emit("找到聖約書籤")
+                # 處理聖約書籤、神秘書籤
+                for kind, template, cost, name, threshold in (
+                    (1, covenant, COVENANT_COST, "聖約", self.covenantThreshold),
+                    (2, mystic, MYSTIC_COST, "神秘", self.mysticThreshold),
+                ):
+                    alreadyFound = covenantFound if kind == 1 else mysticFound
+                    if alreadyFound:
+                        continue
+                    location = self.find_and_double_click(device, screenshot, template, 800, 40, threshold)
+                    if not location:
+                        continue
 
-                    while True:
-                        buy_screenshot = asarray(device.screenshot())
-                        success, self.expectNum, self.moneyNum = self.handle_buy_button(
-                            device, buy_screenshot, buyButton, self.startMode, self.expectNum, 
-                            self.moneyNum, 184000, self.emitLog, self.emitMoney
-                        )
-                        if success:
+                    if kind == 1:
+                        covenantFound = True
+                    else:
+                        mysticFound = True
+                    print(f"find {name}!")
+                    self.emitLog.emit(f"找到{name}書籤（相似度 {location['confidence']:.2f}）")
+
+                    if self.buy_bookmark(device, buyButton, refreshButton, kind, cost, name):
+                        popupFailTime = 0
+                        refreshesWithout[kind] = 0
+                        if kind == 1:
                             covenantFoundTime += 1
-
-                            # 購買完成後先判斷一次刷新按鈕，若因為網路波動導致loading就延長一秒，避免在loading中還在跑後續動作導致可能有書籤漏買
-                            while True:
-                                refresh_screenshot = asarray(device.screenshot())
-                                isNetworkStable = self.find_template(refresh_screenshot, refreshButton)
-                                if isNetworkStable:
-                                    break
-                                else:
-                                    self.emitLog.emit("===== 網路波動中，延時1秒 =====")
-                                    QtCore.QThread.sleep(1)
-                            break
-                        QtCore.QThread.sleep(1)
-                else:
-                    print("not find covenant!")
-
-                # 處理神秘書籤
-                found = self.find_and_double_click(device, screenshot, mystic, 800, 40)
-                if found and (not mysticFound):
-                    mysticFound = True
-                    print("find mystic!")
-                    self.emitLog.emit("找到神秘書籤")
-
-                    while True:
-                        buy_screenshot = asarray(device.screenshot())
-                        success, self.expectNum, self.moneyNum = self.handle_buy_button(
-                            device, buy_screenshot, buyButton, self.startMode, self.expectNum, 
-                            self.moneyNum, 280000, self.emitLog, self.emitMoney
-                        )
-                        if success:
+                        else:
                             mysticFoundTime += 1
+                    else:
+                        # 購買視窗沒出現：重設成「未找到」，下一輪重新點，避免漏買
+                        popupFailTime += 1
+                        if kind == 1:
+                            covenantFound = False
+                        else:
+                            mysticFound = False
+                        if popupFailTime >= config["max_popup_retry"]:
+                            raise StuckError(f"點了{name}書籤，購買視窗連續 {popupFailTime} 次沒出現")
+                        self.emitLog.emit(f"購買視窗沒出現，重新嘗試({popupFailTime}/{config['max_popup_retry']})")
+                        retryPending = True
 
-                            # 購買完成後先判斷一次刷新按鈕，若因為網路波動導致loading就延長一秒，避免在loading中還在跑後續動作導致可能有書籤漏買
-                            while True:
-                                refresh_screenshot = asarray(device.screenshot())
-                                isNetworkStable = self.find_template(refresh_screenshot, refreshButton)
-                                if isNetworkStable:
-                                    break
-                                else:
-                                    self.emitLog.emit("===== 網路波動中，延時1秒 =====")
-                                    QtCore.QThread.sleep(1)
-                            break
-                        QtCore.QThread.sleep(1)
-                else:
-                    print("not find mystic!")
+                    # 買完後畫面可能變了，重新截圖
+                    screenshot = self.screenshot(device)
+
+                # 剛剛有書籤的購買視窗沒出現：這一輪不刷新也不滑動，下一輪在同一個畫面重新點
+                if retryPending:
+                    self.wait(1)
+                    continue
 
                 # 處理刷新
-                if needRefresh:
-                    success, self.stoneNum, self.expectNum = self.handle_refresh_button(
-                        device, screenshot, refreshButton, refreshYesButton, self.stoneNum, 
-                        self.startMode, self.expectNum, self.emitStone, self.emitLog
-                    )
-                    if success:
-                        refreshTime += 1
-                        # 刷新完成後先判斷一次刷新按鈕，若因為網路波動導致loading就延長一秒，避免在loading中還在跑後續動作導致可能有書籤漏買
-                        while True:
-                            refresh_screenshot = asarray(device.screenshot())
-                            isNetworkStable = self.find_template(refresh_screenshot, refreshButton)
-                            if isNetworkStable:
-                                break
-                            else:
-                                self.emitLog.emit("===== 網路波動中，延時1秒 =====")
-                                QtCore.QThread.sleep(1)
 
+                if needRefresh:
+                    # 告警只在刷新前檢查，不會打斷購買
+                    if self.alertEnabled:
+                        reasons = [
+                            f"已連續刷新 {refreshesWithout[k]} 次沒出現{t['name']}（期望 {t['interval']} 次出現 1 個，容忍 {self.alertTolerance} 倍）"
+                            for k, t in alertTargets.items()
+                            if refreshesWithout[k] >= t["interval"] * self.alertTolerance
+                        ]
+                        if reasons:
+                            self.raise_alert("；".join(reasons))
+
+                    if self.refresh_shop(device, refreshButton, refreshYesButton):
+                        refreshTime += 1
+                        refreshesWithout[1] += 1
+                        refreshesWithout[2] += 1
+                        popupFailTime = 0
                         needRefresh = False
                         covenantFound = False
                         mysticFound = False
-                        QtCore.QThread.sleep(2) # 調整為兩秒，一秒為動作間隔，一秒為等待UI動畫跑完
+                        self.wait(2)  # 調整為兩秒，一秒為動作間隔，一秒為等待UI動畫跑完
                 else:
                     device.swipe(1400, 500, 1400, 200, 0.1)
                     needRefresh = True
-                    QtCore.QThread.sleep(1)
-
-            # finished report
-            self.emitLog.emit("===== 結算 =====")
-            self.emitLog.emit("共花費:")
-            self.emitLog.emit(f"天空石: {refreshTime*3}個")
-            self.emitLog.emit(f"金幣: {covenantFoundTime*184000+mysticFoundTime*280000}元")
-            self.emitLog.emit("獲得書籤:")
-            self.emitLog.emit(f"聖約: {covenantFoundTime}次")
-            self.emitLog.emit(f"神秘: {mysticFoundTime}次")
+                    self.wait(1)
 
             self.isFinish.emit()
 
+        except StopRequested:
+            self.emitLog.emit("===== 已停止 =====")
+            self.isFinish.emit()
+
+        except AlertStop:
+            self.emitLog.emit("===== 告警：選擇終止這輪 =====")
+            self.isFinish.emit()
+
+        except StuckError as e:
+            self.emitLog.emit(f"停止: {e}")
+            self.isError.emit()
+
         except Exception as e:
             print(e)
-            # self.emitLog.emit(str(e))
+            self.emitLog.emit(f"錯誤: {e}")
             self.isError.emit()
+
+        finally:
+            # finished report：不論正常結束、停止或錯誤，有開始刷就顯示結算
+            if started:
+                self.emitLog.emit("===== 結算 =====")
+                self.emitLog.emit("共花費:")
+                self.emitLog.emit(f"天空石: {refreshTime*3}個")
+                self.emitLog.emit(f"金幣: {covenantFoundTime*COVENANT_COST+mysticFoundTime*MYSTIC_COST}元")
+                self.emitLog.emit("獲得書籤:")
+                self.emitLog.emit(f"聖約: {covenantFoundTime}次")
+                self.emitLog.emit(f"神秘: {mysticFoundTime}次")
+
+
+# 偵測模式：只截一張圖看目前畫面有沒有聖約 / 神秘書籤，不做任何點擊或滑動
+class detectWorker(QtCore.QThread):
+    emitLog = QtCore.pyqtSignal(str)
+    isFinish = QtCore.pyqtSignal()
+
+    covenantThreshold = DEFAULT_COVENANT_THRESHOLD
+    mysticThreshold = DEFAULT_MYSTIC_THRESHOLD
+
+    # 偵測用的門檻跟刷商店相同，按下偵測前由 UI 設定
+    def setThresholds(self, covenantThreshold: float, mysticThreshold: float):
+        self.covenantThreshold = covenantThreshold
+        self.mysticThreshold = mysticThreshold
+
+    # 找模板並回報相似度：threshold 設 0 會回傳最像的位置，方便知道差多少
+    def describe(self, screenshot, template, name, threshold):
+        best = aircv.find_template(screenshot, template, 0)
+        confidence = best["confidence"] if best else 0
+        if confidence >= threshold:
+            self.emitLog.emit(f"✔ {name}: 有（相似度 {confidence:.2f}，門檻 {threshold:.2f}）")
+        else:
+            self.emitLog.emit(f"✘ {name}: 沒有（最高相似度 {confidence:.2f}，需 ≥ {threshold:.2f}）")
+
+    def run(self):
+        try:
+            self.emitLog.emit("===== 偵測（不會點擊或滑動） =====")
+            adb.connect(adb_addr, timeout=10)
+            device = adb.device(serial=adb_addr)
+
+            width, height = device.window_size()
+            if sorted((width, height)) != [1080, 1920]:
+                self.emitLog.emit(f"注意: 模擬器解析度是 {width}x{height}，建議 1920x1080")
+
+            screenshot = asarray(device.screenshot())
+
+            self.describe(screenshot, imread("img/covenantLocation.png"), "聖約書籤", self.covenantThreshold)
+            self.describe(screenshot, imread("img/mysticLocation.png"), "神秘書籤", self.mysticThreshold)
+            # 順便確認是不是在商店畫面、語系圖片對不對
+            self.describe(screenshot, imread(f"img/refreshButton-{e7_language}.png"), f"刷新按鈕({e7_language})", BUTTON_THRESHOLD)
+
+            self.emitLog.emit("只看目前畫面，下半部的商品要自己滑下去再偵測一次")
+        except Exception as e:
+            self.emitLog.emit(f"錯誤: {e}")
+        finally:
+            self.isFinish.emit()
 
 
 class Ui_Main(object):
@@ -300,17 +564,17 @@ class Ui_Main(object):
     # 小工具UI初始化
     def setupUi(self, Main):
         Main.setObjectName("Main")
-        Main.resize(310, 460)
-        Main.setMinimumSize(QtCore.QSize(310, 500))
-        Main.setMaximumSize(QtCore.QSize(310, 500))
+        Main.resize(310, 530)
+        Main.setMinimumSize(QtCore.QSize(310, 530))
+        Main.setMaximumSize(QtCore.QSize(310, 530))
         font = QtGui.QFont()
         font.setFamily("微軟正黑體")
         font.setPointSize(12)
         Main.setFont(font)
         self.tabWidget = QtWidgets.QTabWidget(Main)
-        self.tabWidget.setGeometry(QtCore.QRect(5, 5, 300, 490))
-        self.tabWidget.setMinimumSize(QtCore.QSize(300, 490))
-        self.tabWidget.setMaximumSize(QtCore.QSize(300, 490))
+        self.tabWidget.setGeometry(QtCore.QRect(5, 5, 300, 520))
+        self.tabWidget.setMinimumSize(QtCore.QSize(300, 520))
+        self.tabWidget.setMaximumSize(QtCore.QSize(300, 520))
         font = QtGui.QFont()
         font.setFamily("微軟正黑體")
         font.setPointSize(12)
@@ -318,8 +582,8 @@ class Ui_Main(object):
         self.tabWidget.setStyleSheet("")
         self.tabWidget.setObjectName("tabWidget")
         self.functionTab = QtWidgets.QWidget()
-        self.functionTab.setMinimumSize(QtCore.QSize(300, 490))
-        self.functionTab.setMaximumSize(QtCore.QSize(300, 490))
+        self.functionTab.setMinimumSize(QtCore.QSize(300, 520))
+        self.functionTab.setMaximumSize(QtCore.QSize(300, 520))
         font = QtGui.QFont()
         font.setFamily("微軟正黑體")
         font.setPointSize(12)
@@ -401,7 +665,7 @@ class Ui_Main(object):
         )
         self.stoneTotalShowEdit.setObjectName("stoneTotalShowEdit")
         self.startButton = QtWidgets.QPushButton(self.functionTab)
-        self.startButton.setGeometry(QtCore.QRect(140, 400, 100, 40))
+        self.startButton.setGeometry(QtCore.QRect(140, 430, 100, 40))
         font = QtGui.QFont()
         font.setFamily("微軟正黑體")
         font.setPointSize(12)
@@ -411,6 +675,53 @@ class Ui_Main(object):
         self.startButton.setFlat(False)
         self.startButton.setObjectName("startButton")
         self.startButton.clicked.connect(self.startPressEvent)
+        self.alertCheckBox = QtWidgets.QCheckBox(self.functionTab)
+        self.alertCheckBox.setGeometry(QtCore.QRect(40, 92, 100, 24))
+        self.alertCheckBox.setFont(font)
+        self.alertCheckBox.setObjectName("alertCheckBox")
+        self.alertCheckBox.setChecked(False)  # 告警模式預設關閉
+        self.alertCheckBox.toggled.connect(self.alertToggled)
+        self.alertToleranceSpin = QtWidgets.QSpinBox(self.functionTab)
+        self.alertToleranceSpin.setGeometry(QtCore.QRect(140, 92, 70, 24))
+        self.alertToleranceSpin.setFont(font)
+        self.alertToleranceSpin.setRange(1, 99)
+        self.alertToleranceSpin.setValue(2)
+        self.alertToleranceSpin.setEnabled(False)
+        self.alertToleranceSpin.setObjectName("alertToleranceSpin")
+        self.alertToleranceLabel = QtWidgets.QLabel(self.functionTab)
+        self.alertToleranceLabel.setGeometry(QtCore.QRect(220, 92, 30, 24))
+        self.alertToleranceLabel.setObjectName("alertToleranceLabel")
+        self.thresholdCheckBox = QtWidgets.QCheckBox(self.functionTab)
+        self.thresholdCheckBox.setGeometry(QtCore.QRect(40, 245, 100, 24))
+        self.thresholdCheckBox.setFont(font)
+        self.thresholdCheckBox.setObjectName("thresholdCheckBox")
+        self.thresholdCheckBox.setChecked(False)  # 自訂相似度預設關閉
+        self.thresholdCheckBox.setToolTip("自訂書籤的相似度門檻，可先用「偵測」按鈕看實際相似度再決定")
+        self.thresholdCheckBox.toggled.connect(self.thresholdToggled)
+        thresholdValidator = QtGui.QDoubleValidator(0.01, 1.0, 2)
+        thresholdValidator.setNotation(QtGui.QDoubleValidator.Notation.StandardNotation)
+        self.covenantThresholdInput = QtWidgets.QLineEdit(self.functionTab)
+        self.covenantThresholdInput.setGeometry(QtCore.QRect(145, 245, 55, 24))
+        self.covenantThresholdInput.setFont(font)
+        self.covenantThresholdInput.setValidator(thresholdValidator)
+        self.covenantThresholdInput.setPlaceholderText(f"聖約{DEFAULT_COVENANT_THRESHOLD}")
+        self.covenantThresholdInput.setToolTip(f"聖約相似度門檻，空白則用預設值 {DEFAULT_COVENANT_THRESHOLD}")
+        self.covenantThresholdInput.setEnabled(False)
+        self.covenantThresholdInput.setObjectName("covenantThresholdInput")
+        self.mysticThresholdInput = QtWidgets.QLineEdit(self.functionTab)
+        self.mysticThresholdInput.setGeometry(QtCore.QRect(205, 245, 55, 24))
+        self.mysticThresholdInput.setFont(font)
+        self.mysticThresholdInput.setValidator(thresholdValidator)
+        self.mysticThresholdInput.setPlaceholderText(f"神秘{DEFAULT_MYSTIC_THRESHOLD}")
+        self.mysticThresholdInput.setToolTip(f"神秘相似度門檻，空白則用預設值 {DEFAULT_MYSTIC_THRESHOLD}")
+        self.mysticThresholdInput.setEnabled(False)
+        self.mysticThresholdInput.setObjectName("mysticThresholdInput")
+        self.detectButton = QtWidgets.QPushButton(self.functionTab)
+        self.detectButton.setGeometry(QtCore.QRect(40, 430, 90, 40))
+        self.detectButton.setFont(font)
+        self.detectButton.setObjectName("detectButton")
+        self.detectButton.setToolTip("只截圖檢查目前畫面有沒有聖約 / 神秘書籤，不會點擊或滑動")
+        self.detectButton.clicked.connect(self.detectPressEvent)
         self.covenantTimeLabel = QtWidgets.QLabel(self.functionTab)
         self.covenantTimeLabel.setGeometry(QtCore.QRect(220, 130, 20, 20))
         self.covenantTimeLabel.setObjectName("covenantTimeLabel")
@@ -418,7 +729,7 @@ class Ui_Main(object):
         self.mysticTimeLabel.setGeometry(QtCore.QRect(220, 170, 20, 20))
         self.mysticTimeLabel.setObjectName("mysticTimeLabel")
         self.logTextBrowser = QtWidgets.QTextBrowser(self.functionTab)
-        self.logTextBrowser.setGeometry(QtCore.QRect(40, 250, 200, 131))
+        self.logTextBrowser.setGeometry(QtCore.QRect(40, 280, 200, 131))
         font = QtGui.QFont()
         font.setPointSize(10)
         self.logTextBrowser.setFont(font)
@@ -486,6 +797,11 @@ class Ui_Main(object):
         self.worker.isError.connect(self.errorWorker)
 
         self.worker.emitLog.connect(lambda text: self.logTextBrowser.append(text))
+        self.worker.emitAlert.connect(self.showAlert)
+
+        self.detectWorker = detectWorker()
+        self.detectWorker.emitLog.connect(lambda text: self.logTextBrowser.append(text))
+        self.detectWorker.isFinish.connect(self.detectFinish)
         self.worker.emitMoney.connect(
             lambda text: self.moneyTotalShowEdit.setText(text)
         )
@@ -508,6 +824,10 @@ class Ui_Main(object):
         self.stoneTextShowLabel.setText(_translate("Main", "天空石"))
         self.stoneTotalShowEdit.setText(_translate("Main", "0"))
         self.startButton.setText(_translate("Main", "開始"))
+        self.detectButton.setText(_translate("Main", "偵測"))
+        self.alertCheckBox.setText(_translate("Main", "告警模式"))
+        self.alertToleranceLabel.setText(_translate("Main", "倍"))
+        self.thresholdCheckBox.setText(_translate("Main", "自訂相似度"))
         self.covenantTimeLabel.setText(_translate("Main", "次"))
         self.mysticTimeLabel.setText(_translate("Main", "次"))
         self.logTextBrowser.setHtml(
@@ -615,12 +935,91 @@ class Ui_Main(object):
                 self.startProperty(False)
                 return
 
-            self.worker.setVariable(startMode, expectNum, moneyNum, stoneNum)
+            covenantThreshold, mysticThreshold = self.getThresholds()
+            self.worker.setThresholds(covenantThreshold, mysticThreshold)
+            self.worker.setVariable(
+                startMode, expectNum, moneyNum, stoneNum,
+                self.alertCheckBox.isChecked(), self.alertToleranceSpin.value()
+            )
             self.worker.start()
         else:
-            self.worker.terminate()
-            self.logTextBrowser.append("===== 停止 =====")
-            self.startProperty(False)
+            # 不強制中斷執行緒，改成通知 worker 在目前步驟結束後自己停下來
+            self.worker.requestInterruption()
+            self.logTextBrowser.append("停止中，等待目前步驟結束......")
+            self.startButton.setDisabled(True)
+
+    # 告警模式開關：打開時說明用法，並明確告知觸發時會跳出彈窗
+    def alertToggled(self, checked: bool):
+        self.alertToleranceSpin.setEnabled(checked)
+        if not checked:
+            return
+        covenant = expected_interval(COVENANT_RATE)
+        mystic = expected_interval(MYSTIC_RATE)
+        QtWidgets.QMessageBox.information(
+            self.functionTab,
+            "告警模式說明",
+            "告警模式會在「這輪運氣不好」時暫停刷新並詢問你是否繼續。\n\n"
+            "判斷方式：以「刷到 1 個」為期望值，連續刷新超過「期望次數 × 容忍倍數」都沒出現就告警。\n"
+            "不論哪種模式，聖約和神秘都會各自計算，任一種超過就告警：\n"
+            f"• 聖約：期望 {covenant} 次出現 1 個\n"
+            f"• 神秘：期望 {mystic} 次出現 1 個\n"
+            f"例如容忍 2 倍：聖約連續 {covenant * 2} 次、或神秘連續 {mystic * 2} 次沒出現就告警。\n"
+            "刷到哪一種，就重新計算那一種。\n\n"
+            "⚠ 觸發告警時會暫停刷新，並跳出彈窗詢問：\n"
+            "• 是：繼續刷到目標，這輪不再告警\n"
+            "• 否：終止這輪並結算\n\n"
+            "提醒：刷越多次，中間出現一段長時間沒出現的機率越高，天空石用得多時建議把倍數填大一點。",
+        )
+
+    # 自訂相似度開關：打開才能填
+    def thresholdToggled(self, checked: bool):
+        self.covenantThresholdInput.setEnabled(checked)
+        self.mysticThresholdInput.setEnabled(checked)
+
+    # 取得書籤相似度門檻：開關有開且有填合法數值（0~1）才用使用者的，否則用預設值
+    def getThresholds(self):
+        def parse(text: str, default: float, name: str):
+            if not self.thresholdCheckBox.isChecked() or not text.strip():
+                return default
+            try:
+                value = float(text)
+            except ValueError:
+                value = -1
+            if 0 < value <= 1:
+                return value
+            self.logTextBrowser.append(f"{name}相似度「{text}」不是 0~1 的數字，改用預設值 {default}")
+            return default
+
+        return (
+            parse(self.covenantThresholdInput.text(), DEFAULT_COVENANT_THRESHOLD, "聖約"),
+            parse(self.mysticThresholdInput.text(), DEFAULT_MYSTIC_THRESHOLD, "神秘"),
+        )
+
+    # 觸發告警：跳彈窗詢問是否繼續，把結果回給 worker
+    def showAlert(self, message: str):
+        answer = QtWidgets.QMessageBox.question(
+            self.functionTab,
+            "告警：這輪運氣不好",
+            f"{message}\n\n要繼續刷新嗎？\n• 是：繼續刷到目標，這輪不再告警\n• 否：終止這輪並結算",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        self.worker.answerAlert(answer == QtWidgets.QMessageBox.StandardButton.Yes)
+
+    # 偵測按鈕click事件：只截圖判斷，不做任何動作
+    def detectPressEvent(self):
+        if self.start or self.detectWorker.isRunning():
+            return
+        self.logTextBrowser.setText("")
+        self.detectButton.setDisabled(True)
+        self.startButton.setDisabled(True)
+        self.detectWorker.setThresholds(*self.getThresholds())
+        self.detectWorker.start()
+
+    # 偵測結束：恢復按鈕
+    def detectFinish(self):
+        self.detectButton.setDisabled(False)
+        self.startButton.setDisabled(False)
 
     # 如果按下開始，將按鈕文字設成停止並禁用所有表單項
     def startProperty(self, isDisabled: bool):
@@ -629,6 +1028,12 @@ class Ui_Main(object):
         else:
             self.startButton.setText("開始")
 
+        self.detectButton.setDisabled(isDisabled)
+        self.alertCheckBox.setDisabled(isDisabled)
+        self.alertToleranceSpin.setDisabled(isDisabled or not self.alertCheckBox.isChecked())
+        self.thresholdCheckBox.setDisabled(isDisabled)
+        self.covenantThresholdInput.setDisabled(isDisabled or not self.thresholdCheckBox.isChecked())
+        self.mysticThresholdInput.setDisabled(isDisabled or not self.thresholdCheckBox.isChecked())
         self.covenantRadioButton.setDisabled(isDisabled)
         self.mysticRadioButton.setDisabled(isDisabled)
         self.stoneRadioButton.setDisabled(isDisabled)
@@ -647,18 +1052,20 @@ class Ui_Main(object):
     def errorWorker(self):
         self.start = False
         self.startProperty(False)
+        self.startButton.setDisabled(False)
 
     # worker停止執行：同發生錯誤
     def stopWorker(self):
         self.start = False
         self.startProperty(False)
+        self.startButton.setDisabled(False)
 
 
 if __name__ == "__main__":
     import sys
 
     app = QtWidgets.QApplication(sys.argv)
-    app.setWindowIcon(QtGui.QIcon("main.ico"))
+    app.setWindowIcon(QtGui.QIcon(resource_path("main.ico")))
 
     Main = QtWidgets.QWidget()
     ui = Ui_Main()
