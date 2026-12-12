@@ -41,7 +41,8 @@ jobs:
       # 4. 使用 PyInstaller 打包 (macOS)
       - name: Build with PyInstaller (macOS)
         if: inputs.target_os == 'macos'
-        run: pyinstaller -F -w -i main.icns --add-data "img:img" --hidden-import PyQt6 --name Epic7AutoBookmark main.py
+        # macOS 不用 -F（單檔模式會在 Dock 出現兩個 icon，PyInstaller 也不建議 .app 用單檔模式）
+        run: pyinstaller -w -i main.icns --add-data "img:img" --hidden-import PyQt6 --name Epic7AutoBookmark main.py
 
       # 5. 為 macOS 簽署 .app
       - name: Sign macOS app

@@ -454,6 +454,10 @@ class worker(QtCore.QThread):
                     self.wait(1)
                     continue
 
+                # 買完後已經達成目標（或金幣、天空石不夠）就直接結束，不再多刷新一次
+                if not self.should_continue():
+                    break
+
                 # 處理刷新
 
                 if needRefresh:
